@@ -261,14 +261,155 @@
             }
         }
 
-        // Save data to localStorage
+        // ===== Storage: IndexedDB (hundreds of MB+ capacity), debounced async saves =====
+        const IDB_NAME = 'cueCardApp';
+        const IDB_STORE = 'kv';
+        const IDB_KEY = 'appData';
+        let dbPromise = null;
+
+        function openDB() {
+            if (!dbPromise) {
+                dbPromise = new Promise((resolve, reject) => {
+                    const req = indexedDB.open(IDB_NAME, 1);
+                    req.onupgradeneeded = () => { req.result.createObjectStore(IDB_STORE); };
+                    req.onsuccess = () => resolve(req.result);
+                    req.onerror = () => reject(req.error);
+                    req.onblocked = () => reject(new Error('IndexedDB blocked'));
+                });
+                dbPromise.catch(() => { dbPromise = null; });
+            }
+            return dbPromise;
+        }
+
+        async function idbSet(value) {
+            const db = await openDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(IDB_STORE, 'readwrite');
+                tx.objectStore(IDB_STORE).put(value, IDB_KEY);
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => reject(tx.error);
+                tx.onabort = () => reject(tx.error);
+            });
+        }
+
+        async function idbGet() {
+            const db = await openDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(IDB_STORE, 'readonly');
+                const req = tx.objectStore(IDB_STORE).get(IDB_KEY);
+                req.onsuccess = () => resolve(req.result || null);
+                req.onerror = () => reject(req.error);
+            });
+        }
+
+        // Warn in a banner instead of freezing the UI when saving fails
+        let quotaWarnedRecently = 0;
+        function showQuotaWarning() {
+            const now = Date.now();
+            if (now - quotaWarnedRecently < 15000) return; // throttle: at most once per 15s
+            quotaWarnedRecently = now;
+            let banner = document.getElementById('quota-warning-banner');
+            if (!banner) {
+                banner = document.createElement('div');
+                banner.id = 'quota-warning-banner';
+                banner.className = 'bg-yellow-100 border-l-4 border-yellow-400 p-4 mb-8 no-print';
+                banner.innerHTML = `
+                    <div class="flex">
+                        <div class="flex-shrink-0"><i class="fas fa-exclamation-triangle text-yellow-400"></i></div>
+                        <div class="ml-3">
+                            <p class="text-sm text-yellow-700">
+                                <strong>保存到浏览器本地存储失败！</strong><br>
+                                磁盘空间可能不足或存储被浏览器限制。当前编辑仍在内存中，请尽快点击 <strong>"Export Data"</strong> 导出 ZIP 备份，以免关闭页面后丢失。
+                            </p>
+                        </div>
+                    </div>`;
+                const main = document.querySelector('main .max-w-5xl');
+                main.insertBefore(banner, main.firstChild);
+            }
+            banner.style.display = 'block';
+            setTimeout(() => { banner.style.display = 'none'; }, 12000);
+        }
+
+        // Debounced, never-overlapping async save. Falls back to localStorage on failure.
+        let saveTimer = null;
+        let saveInFlight = false;
+        let saveDirty = false;
+
         function saveData() {
+            clearTimeout(saveTimer);
+            saveTimer = setTimeout(flushSave, 200);
+        }
+
+        async function flushSave() {
+            if (saveInFlight) { saveDirty = true; return; }
+            saveInFlight = true;
             const dataToSave = {
                 title: coverTitleInput.value,
                 author: coverAuthorInput.value,
                 slides: slideData
             };
-            localStorage.setItem('cueCardAppData', JSON.stringify(dataToSave));
+            try {
+                await idbSet(dataToSave);
+            } catch (e) {
+                console.error('IndexedDB save failed, falling back to localStorage', e);
+                try {
+                    localStorage.setItem('cueCardAppData', JSON.stringify(dataToSave));
+                } catch (e2) {
+                    showQuotaWarning();
+                }
+            } finally {
+                saveInFlight = false;
+                if (saveDirty) { saveDirty = false; flushSave(); }
+            }
+        }
+
+        // Load saved data: prefer IndexedDB, migrate old localStorage cache once
+        async function loadSavedData() {
+            try {
+                const data = await idbGet();
+                if (data && Array.isArray(data.slides)) return data;
+            } catch (e) {
+                console.warn('IndexedDB read failed, will try localStorage', e);
+            }
+            const cachedDataStr = localStorage.getItem('cueCardAppData');
+            if (cachedDataStr) {
+                try {
+                    const data = JSON.parse(cachedDataStr);
+                    if (data && Array.isArray(data.slides)) {
+                        try { await idbSet(data); } catch (e) { /* keep in localStorage only */ }
+                        localStorage.removeItem('cueCardAppData');
+                        return data;
+                    }
+                } catch (e) {
+                    console.error('Failed to read cache', e);
+                }
+            }
+            return null;
+        }
+
+        // Compress an image (base64 dataURL) so browser storage can hold many more pages
+        function compressImage(dataUrl, maxDim = 1600, quality = 0.82) {
+            return new Promise((resolve) => {
+                if (!dataUrl || !dataUrl.startsWith('data:image')) { resolve(dataUrl); return; }
+                const img = new Image();
+                img.onload = () => {
+                    let w = img.naturalWidth, h = img.naturalHeight;
+                    const scale = Math.min(1, maxDim / Math.max(w, h));
+                    w = Math.max(1, Math.round(w * scale));
+                    h = Math.max(1, Math.round(h * scale));
+                    const canvas = document.createElement('canvas');
+                    canvas.width = w; canvas.height = h;
+                    const ctx = canvas.getContext('2d');
+                    ctx.fillStyle = '#ffffff';
+                    ctx.fillRect(0, 0, w, h);
+                    ctx.drawImage(img, 0, 0, w, h);
+                    let out;
+                    try { out = canvas.toDataURL('image/jpeg', quality); } catch (err) { resolve(dataUrl); return; }
+                    resolve(out.length < dataUrl.length ? out : dataUrl);
+                };
+                img.onerror = () => resolve(dataUrl);
+                img.src = dataUrl;
+            });
         }
 
         // Listen for changes in the cover inputs
@@ -300,7 +441,7 @@
             renderSlideEditor(newSlide, slideNumber);
         }
 
-        function renderSlideEditor(slide, index) {
+        function renderSlideEditor(slide, index, beforeEl = null) {
             const div = document.createElement('div');
             div.className = 'slide-item bg-white rounded-lg shadow p-6 border border-gray-200';
             div.dataset.id = slide.id;
@@ -314,9 +455,23 @@
                         <i class="fas fa-grip-vertical text-gray-400 mr-3 drag-handle hover:text-gray-600" title="Drag to reorder"></i>
                         <h3 class="text-lg font-medium text-gray-800">Page ${index}</h3>
                     </div>
-                    <button class="delete-btn text-red-500 hover:text-red-700 transition" title="Delete this page">
-                        <i class="fas fa-trash-alt"></i>
-                    </button>
+                    <div class="flex items-center space-x-3">
+                        <button class="insert-before-btn text-gray-500 hover:text-indigo-600 transition" title="在此页面前插入一页">
+                            <i class="fas fa-level-up-alt"></i>
+                        </button>
+                        <button class="insert-after-btn text-gray-500 hover:text-indigo-600 transition" title="在此页面后插入一页">
+                            <i class="fas fa-level-down-alt"></i>
+                        </button>
+                        <button class="duplicate-btn text-gray-500 hover:text-indigo-600 transition" title="复制此页面（图片和讲稿一并复制）">
+                            <i class="fas fa-clone"></i>
+                        </button>
+                        <button class="replace-image-btn text-gray-500 hover:text-indigo-600 transition" title="替换图片">
+                            <i class="fas fa-image"></i>
+                        </button>
+                        <button class="delete-btn text-red-500 hover:text-red-700 transition" title="Delete this page">
+                            <i class="fas fa-trash-alt"></i>
+                        </button>
+                    </div>
                 </div>
                 <div class="flex flex-col md:flex-row gap-6">
                     <!-- Left Side: Image Upload -->
@@ -352,6 +507,10 @@
             const previewImage = div.querySelector('.preview-image');
             const scriptInput = div.querySelector('.script-input');
             const deleteBtn = div.querySelector('.delete-btn');
+            const insertBeforeBtn = div.querySelector('.insert-before-btn');
+            const insertAfterBtn = div.querySelector('.insert-after-btn');
+            const duplicateBtn = div.querySelector('.duplicate-btn');
+            const replaceImageBtn = div.querySelector('.replace-image-btn');
             const dropZone = div.querySelector('.image-drop-zone');
             const fileNameContainer = div.querySelector('.file-name-container');
             const checkbox = div.querySelector('.slide-checkbox');
@@ -362,8 +521,9 @@
             const handleImageFile = (file) => {
                 if (file && file.type.startsWith('image/')) {
                     const reader = new FileReader();
-                    reader.onload = function(e) {
-                        previewImage.src = e.target.result;
+                    reader.onload = async function(e) {
+                        const compressed = await compressImage(e.target.result);
+                        previewImage.src = compressed;
                         previewImage.classList.remove('hidden');
                         uploadTrigger.classList.add('hidden');
                         fileNameContainer.innerHTML = `<p class="text-xs text-gray-500 mt-1 truncate max-w-xs" title="${file.name}">File: ${file.name}</p>`;
@@ -371,7 +531,7 @@
                         // Update data model and save
                         const currentSlide = slideData.find(s => s.id === slide.id);
                         if (currentSlide) {
-                            currentSlide.imageSrc = e.target.result;
+                            currentSlide.imageSrc = compressed;
                             currentSlide.fileName = file.name;
                             saveData();
                         }
@@ -385,6 +545,25 @@
             // Trigger file input on click
             uploadTrigger.addEventListener('click', () => fileInput.click());
             previewImage.addEventListener('click', () => fileInput.click());
+
+            // Replace image button: opens file picker even when no image is set yet
+            replaceImageBtn.addEventListener('click', () => fileInput.click());
+
+            // Insert a blank page before / after this page
+            insertBeforeBtn.addEventListener('click', () => {
+                const idx = slideData.findIndex(s => s.id === slide.id);
+                if (idx >= 0) insertSlideAtIndex(idx);
+            });
+            insertAfterBtn.addEventListener('click', () => {
+                const idx = slideData.findIndex(s => s.id === slide.id);
+                if (idx >= 0) insertSlideAtIndex(idx + 1);
+            });
+
+            // Duplicate this page (image + script) right after it
+            duplicateBtn.addEventListener('click', () => {
+                const idx = slideData.findIndex(s => s.id === slide.id);
+                if (idx >= 0) insertSlideAtIndex(idx + 1, slideData[idx]);
+            });
 
             fileInput.addEventListener('change', function(e) {
                 handleImageFile(e.target.files[0]);
@@ -433,8 +612,39 @@
                 }
             });
 
-            container.appendChild(div);
+            if (beforeEl) {
+                container.insertBefore(div, beforeEl);
+            } else {
+                container.appendChild(div);
+            }
             updateBatchUI();
+        }
+
+        // Insert a new slide (optionally copied from sourceSlide) at position index in both data and DOM
+        function insertSlideAtIndex(index, sourceSlide = null) {
+            const newSlide = {
+                id: generateId(),
+                imageSrc: sourceSlide ? sourceSlide.imageSrc : null,
+                scriptText: sourceSlide ? sourceSlide.scriptText : '',
+                fileName: sourceSlide ? sourceSlide.fileName : ''
+            };
+            slideData.splice(index, 0, newSlide);
+
+            const beforeEl = container.children[index] || null;
+            renderSlideEditor(newSlide, index + 1, beforeEl);
+            updateSlideLabels();
+            saveData();
+            updateBatchUI();
+
+            // Scroll the new page into view and focus its script box
+            const newEl = beforeEl ? beforeEl.previousElementSibling : container.lastElementChild;
+            if (newEl) {
+                newEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                newEl.classList.add('ring-2', 'ring-indigo-400');
+                setTimeout(() => newEl.classList.remove('ring-2', 'ring-indigo-400'), 1500);
+                const ta = newEl.querySelector('.script-input');
+                if (ta) ta.focus();
+            }
         }
 
         function updateSlideLabels() {
@@ -705,19 +915,23 @@
                 slideData = [];
             }
 
+            let chain = Promise.resolve(); // keep images in file order while compressing asynchronously
             validImages.forEach((file) => {
                 const reader = new FileReader();
                 reader.onload = (event) => {
-                    const newSlide = {
-                        id: generateId(),
-                        imageSrc: event.target.result,
-                        scriptText: '',
-                        fileName: file.name
-                    };
-                    slideData.push(newSlide);
-                    renderSlideEditor(newSlide, slideData.length);
-                    saveData(); 
-                    updateBatchUI();
+                    chain = chain.then(async () => {
+                        const compressed = await compressImage(event.target.result);
+                        const newSlide = {
+                            id: generateId(),
+                            imageSrc: compressed,
+                            scriptText: '',
+                            fileName: file.name
+                        };
+                        slideData.push(newSlide);
+                        renderSlideEditor(newSlide, slideData.length);
+                        saveData(); 
+                        updateBatchUI();
+                    });
                 };
                 reader.readAsDataURL(file);
             });
@@ -859,31 +1073,28 @@
             }
         });
 
-        function init() {
+        async function init() {
             addBtn.addEventListener('click', addSlide);
-            
-            const cachedDataStr = localStorage.getItem('cueCardAppData');
-            if (cachedDataStr) {
-                try {
-                    const cachedData = JSON.parse(cachedDataStr);
-                    if (cachedData && Array.isArray(cachedData.slides)) {
-                        coverTitleInput.value = cachedData.title || '';
-                        coverAuthorInput.value = cachedData.author || '';
-                        
-                        if (cachedData.slides.length > 0) {
-                            slideData = cachedData.slides;
-                            slideData.forEach((slide, index) => {
-                                renderSlideEditor(slide, index + 1);
-                            });
-                            updateBatchUI();
-                            return; // If valid cache is loaded, skip adding default slide
-                        }
-                    }
-                } catch (e) {
-                    console.error('Failed to read cache', e);
+
+            // Try to flush any pending debounced save when the page is hidden/closed
+            window.addEventListener('pagehide', () => { if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; flushSave(); } });
+            document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && saveTimer) { clearTimeout(saveTimer); saveTimer = null; flushSave(); } });
+
+            const savedData = await loadSavedData();
+            if (savedData) {
+                coverTitleInput.value = savedData.title || '';
+                coverAuthorInput.value = savedData.author || '';
+
+                if (savedData.slides.length > 0) {
+                    slideData = savedData.slides;
+                    slideData.forEach((slide, index) => {
+                        renderSlideEditor(slide, index + 1);
+                    });
+                    updateBatchUI();
+                    return; // If valid cache is loaded, skip adding default slide
                 }
             }
-            
+
             // If no valid cache is available, add a default slide
             addSlide();
         }
